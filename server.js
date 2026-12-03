@@ -6,6 +6,7 @@ const rateLimit = require('express-rate-limit');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { Pool } = require('pg');
 
 /* ───────────── الإعدادات ───────────── */
 const PORT = Number(process.env.PORT) || 3000;
@@ -58,16 +59,101 @@ function getCookie(req, name) {
   return null;
 }
 
-/* ───────────── التخزين (ملف JSON بكتابة آمنة) ───────────── */
+/* ───────────── التخزين الدائم عبر Neon مع ترحيل JSON مرة واحدة ───────────── */
 const DATA_DIR = path.join(__dirname, 'data');
 const FILE = path.join(DATA_DIR, 'suggestions.json');
 fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
 let list = [];
 try { list = JSON.parse(fs.readFileSync(FILE, 'utf8')); } catch { list = []; }
-function save() {
+const DATABASE_URL = process.env.DATABASE_URL;
+const pool = DATABASE_URL ? new Pool({
+  connectionString: DATABASE_URL,
+  ssl: { rejectUnauthorized: false },
+  max: 5,
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 10000
+}) : null;
+
+function saveLocal() {
   const tmp = FILE + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(list), { mode: 0o600 });
   fs.renameSync(tmp, FILE);
+}
+
+async function initStorage() {
+  if (!pool) {
+    console.warn('⚠ DATABASE_URL غير موجود؛ التخزين المحلي JSON مستخدم (غير دائم على Render).');
+    return;
+  }
+  await pool.query(`CREATE TABLE IF NOT EXISTS suggestions (
+    id TEXT PRIMARY KEY,
+    idea TEXT NOT NULL,
+    contact TEXT NOT NULL DEFAULT '',
+    at BIGINT NOT NULL,
+    read BOOLEAN NOT NULL DEFAULT FALSE,
+    ip TEXT NOT NULL,
+    h TEXT NOT NULL
+  )`);
+  const count = await pool.query('SELECT COUNT(*)::int AS n FROM suggestions');
+  // استيراد ملف JSON القديم مرة واحدة فقط إذا كان الجدول فارغاً.
+  if (count.rows[0].n === 0 && Array.isArray(list) && list.length) {
+    for (const item of list.slice(-MAX_STORED)) {
+      await pool.query(
+        `INSERT INTO suggestions (id, idea, contact, at, read, ip, h)
+         VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO NOTHING`,
+        [item.id, item.idea, item.contact || '', item.at, !!item.read, item.ip || '', item.h || '']
+      );
+    }
+    console.log(`✔ تم استيراد ${Math.min(list.length, MAX_STORED)} اقتراح من ملف JSON إن كان موجوداً.`);
+  }
+  list = [];
+  console.log('✔ Neon متصل؛ تخزين الاقتراحات دائم عبر PostgreSQL.');
+}
+
+async function findDuplicate(ideaH, ipH) {
+  if (pool) {
+    const r = await pool.query('SELECT 1 FROM suggestions WHERE h=$1 AND ip=$2 LIMIT 1', [ideaH, ipH]);
+    return r.rowCount > 0;
+  }
+  return list.some((x) => x.h === ideaH && x.ip === ipH);
+}
+async function addSuggestion(item) {
+  if (pool) {
+    await pool.query(
+      'INSERT INTO suggestions (id, idea, contact, at, read, ip, h) VALUES ($1,$2,$3,$4,$5,$6,$7)',
+      [item.id, item.idea, item.contact, item.at, item.read, item.ip, item.h]
+    );
+    await pool.query('DELETE FROM suggestions WHERE id IN (SELECT id FROM suggestions ORDER BY at DESC OFFSET $1)', [MAX_STORED]);
+    return;
+  }
+  list.push(item);
+  if (list.length > MAX_STORED) list = list.slice(-MAX_STORED);
+  saveLocal();
+}
+async function getSuggestions() {
+  if (pool) {
+    const r = await pool.query('SELECT id, idea, contact, at, read FROM suggestions ORDER BY at DESC LIMIT $1', [MAX_STORED]);
+    return r.rows.map(x => ({ ...x, at: Number(x.at) }));
+  }
+  return list.slice().reverse().map(({ id, idea, contact, at, read }) => ({ id, idea, contact, at, read }));
+}
+async function toggleSuggestionRead(id) {
+  if (pool) {
+    const r = await pool.query('UPDATE suggestions SET read = NOT read WHERE id=$1 RETURNING read', [id]);
+    return r.rows[0] ? r.rows[0].read : null;
+  }
+  const it = list.find(x => x.id === id);
+  if (!it) return null;
+  it.read = !it.read; saveLocal(); return it.read;
+}
+async function removeSuggestion(id) {
+  if (pool) {
+    const r = await pool.query('DELETE FROM suggestions WHERE id=$1', [id]);
+    return r.rowCount > 0;
+  }
+  const i = list.findIndex(x => x.id === id);
+  if (i < 0) return false;
+  list.splice(i, 1); saveLocal(); return true;
 }
 
 /* ───────────── الجلسات و الـ knock و القفل ───────────── */
@@ -170,6 +256,8 @@ app.use('/api', (req, res, next) => {
   next();
 });
 
+const asyncRoute = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+
 const mk = (windowMs, limit) => rateLimit({
   windowMs, limit, standardHeaders: false, legacyHeaders: false,
   handler: (req, res) => res.status(429).json({ m: 'slow' })
@@ -180,7 +268,7 @@ app.use('/api', globalLimiter);
 /* ── عام: رمز التوقيت + إرسال اقتراح ── */
 app.post('/api/t', mk(10 * 60 * 1000, 40), (req, res) => res.json({ t: makeT() }));
 
-app.post('/api/suggest', mk(10 * 60 * 1000, 4), (req, res) => {
+app.post('/api/suggest', mk(10 * 60 * 1000, 4), asyncRoute(async (req, res) => {
   const b = req.body || {};
   if (typeof b.hp === 'string' && b.hp.length) return res.json({ ok: true }); // فخ البوتات
   const chk = checkT(b.t);
@@ -193,13 +281,11 @@ app.post('/api/suggest', mk(10 * 60 * 1000, 4), (req, res) => {
 
   const ipH = hmac('ip:' + req.ip).slice(0, 16);
   const ideaH = hmac('i:' + idea).slice(0, 16);
-  if (list.some((x) => x.h === ideaH && x.ip === ipH)) return res.json({ ok: true }); // نفس الفكرة
+  if (await findDuplicate(ideaH, ipH)) return res.json({ ok: true }); // نفس الفكرة
 
-  list.push({ id: crypto.randomUUID(), idea, contact, at: Date.now(), read: false, ip: ipH, h: ideaH });
-  if (list.length > MAX_STORED) list = list.slice(-MAX_STORED);
-  save();
+  await addSuggestion({ id: crypto.randomUUID(), idea, contact, at: Date.now(), read: false, ip: ipH, h: ideaH });
   res.json({ ok: true });
-});
+}));
 
 /* ── مخفي: knock ثم دخول المالك ── */
 app.post('/api/k', mk(60 * 60 * 1000, 12), (req, res) => {
@@ -252,21 +338,18 @@ app.post('/api/login', mk(15 * 60 * 1000, 12), async (req, res) => {
 });
 
 /* ── المالك فقط ── */
-app.get('/api/admin/suggestions', requireAdmin, (req, res) => {
-  res.json({ items: list.slice().reverse().map(({ id, idea, contact, at, read }) => ({ id, idea, contact, at, read })) });
-});
-app.post('/api/admin/read/:id', requireAdmin, (req, res) => {
-  const it = list.find((x) => x.id === req.params.id);
-  if (!it) return res.status(404).json({});
-  it.read = !it.read; save();
-  res.json({ ok: true, read: it.read });
-});
-app.delete('/api/admin/suggestions/:id', requireAdmin, (req, res) => {
-  const i = list.findIndex((x) => x.id === req.params.id);
-  if (i < 0) return res.status(404).json({});
-  list.splice(i, 1); save();
+app.get('/api/admin/suggestions', requireAdmin, asyncRoute(async (req, res) => {
+  res.json({ items: await getSuggestions() });
+}));
+app.post('/api/admin/read/:id', requireAdmin, asyncRoute(async (req, res) => {
+  const read = await toggleSuggestionRead(req.params.id);
+  if (read === null) return res.status(404).json({});
+  res.json({ ok: true, read });
+}));
+app.delete('/api/admin/suggestions/:id', requireAdmin, asyncRoute(async (req, res) => {
+  if (!(await removeSuggestion(req.params.id))) return res.status(404).json({});
   res.json({ ok: true });
-});
+}));
 app.post('/api/admin/logout', requireAdmin, (req, res) => {
   sessions.delete(req.sess.sid);
   res.clearCookie(COOKIE, { httpOnly: true, sameSite: 'strict', secure: isProd, path: '/' });
@@ -285,4 +368,9 @@ app.use((err, req, res, next) => { // eslint-disable-line
   res.status(code).json({ m: code === 500 ? 'error' : 'bad request' });
 });
 
-app.listen(PORT, HOST, () => console.log(`▶ absi suggestion شغّال على http://localhost:${PORT}`));
+initStorage().then(() => {
+  app.listen(PORT, HOST, () => console.log(`▶ absi suggestion شغّال على http://localhost:${PORT}`));
+}).catch((err) => {
+  console.error('✖ فشل الاتصال بقاعدة البيانات:', err.message);
+  process.exit(1);
+});
