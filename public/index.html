@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#050203">
+<title>ABSI SUGGESTION</title>
+<link rel="icon" href="/absi.gif">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="bg"></div>
+  <img class="ghost" src="/absi.gif" alt="" draggable="false">
+  <div id="floaters" aria-hidden="true"></div>
+  <div class="scan" aria-hidden="true"></div>
+
+  <main>
+    <h1 class="top">اقترح لبث أجمل</h1>
+
+    <form id="form" class="board" autocomplete="off" novalidate>
+      <span class="cr tl"></span><span class="cr tr"></span><span class="cr bl"></span><span class="cr br"></span>
+
+      <div class="board-head">
+        <div class="avatar" id="sigil"><img src="/absi.gif" alt="" draggable="false"></div>
+        <div class="title" data-text="ABSI SUGGESTION">ABSI SUGGESTION</div>
+      </div>
+
+      <textarea id="idea" maxlength="1000" placeholder="اكتب فكرتك هون..." aria-label="فكرتك"></textarea>
+
+      <div class="row">
+        <span class="count"><b id="cnt">0</b> / 1000</span>
+        <button type="submit" id="send"><span>إرسال الفكرة</span></button>
+      </div>
+
+      <input type="text" id="hp" name="website" class="hp" tabindex="-1" autocomplete="off" aria-hidden="true">
+    </form>
+
+    <p class="sub">ساهم لتكون جزء من البث</p>
+
+    <label class="contact" for="contact">
+      <span>اكتب طريقة تواصل</span>
+      <input type="text" id="contact" maxlength="100" placeholder="ديسكورد / انستا / ..." autocomplete="off">
+    </label>
+  </main>
+
+  <div id="toast" role="status" aria-live="polite"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
